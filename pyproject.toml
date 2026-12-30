@@ -16,7 +16,7 @@ dependencies = [
     "numpy>=1.22,<3",
 ]
 urls = { "Homepage" = "https://github.com/iver56/loudness" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 
 [tool.scikit-build]
 cmake.version = ">=3.22"
