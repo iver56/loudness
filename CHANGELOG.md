@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+* Speed up `integrated_loudness`, typically by a factor of 8 to 11 on x86-64 CPUs with AVX2. It still runs in a single thread. Audio in channels-first memory layout, e.g. `audio.T`, is no longer copied, which makes the speedup even larger there.
+* Improve the numerical precision of the loudness filter
 * Raise the minimum supported sample rate from 16 Hz to 4000 Hz. Lower sample rates are not compatible with the loudness filter and the internal buffer sizes.
 * Raise the minimum supported NumPy version from 1.22 to 1.23.2, which is the first version with wheels for Python 3.11
 

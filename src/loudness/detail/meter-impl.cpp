@@ -31,6 +31,8 @@ namespace loudness::detail {
         void initInterpolator(unsigned num_channels, unsigned long samplerate);
         void recalcChannelWeights();
         void calcSubBlocks();
+        void addSubBlock(double energy);
+        void addGatingBlocks();
         void addIntegrationBlock();
         void addShorttermBlock();
         [[nodiscard]] double energyInInterval(std::size_t interval_frames) const;
@@ -39,6 +41,9 @@ namespace loudness::detail {
 
         template <ConstData T>
         void filter(T* src, std::size_t offset, std::size_t frames);
+
+        template <ConstData T>
+        std::size_t filterSubBlocksInLanes(T* src, std::size_t offset, std::size_t frames);
 
         template <ConstData T>
         void findSamplePeaks(T* src, std::size_t frames);
@@ -213,35 +218,156 @@ namespace loudness::detail {
         }
     }
 
+    /** Pointer to a sample in either interleaved or planar audio */
+    template <ConstData T>
+    auto samplePointer(T* src, std::size_t frame, std::size_t channel, std::size_t channels)
+    {
+        if constexpr (std::is_pointer_v<T>) {
+            return src[channel] + frame;
+        }
+        else {
+            return src + frame * channels + channel;
+        }
+    }
+
     template <ConstData T>
     void Impl::filter(T* src, std::size_t offset, std::size_t frames)
     {
         // Apply filter
         const std::size_t channels = audio_data_.size();
+        const std::size_t stride = std::is_pointer_v<T> ? 1 : channels;
         for (std::size_t c = 0; c < channels; ++c) {
             if (channel_map_[c] == Channel::Unused) {
                 continue;
             }
-            double* audio = audio_data_[c].data() + audio_data_index_;
-            if constexpr (std::is_pointer_v<T>) {
-                std::transform(src[c] + offset, src[c] + offset + frames, audio, [this, c](auto val) {
-                    double filtered =
-                        k_filter_.apply(static_cast<double>(val) / getScalingFactor<std::remove_pointer_t<T>>(), c);
-                    return filtered * filtered;
-                });
-            }
-            else {
-                for (std::size_t i = 0; i < frames; ++i) {
-                    audio[i] = k_filter_.apply(
-                        static_cast<double>(src[(i + offset) * channels + c]) / getScalingFactor<T>(), c);
-                    audio[i] *= audio[i];
-                }
-            }
+            k_filter_.filter(samplePointer(src, offset, c, channels), stride, frames, c,
+                             audio_data_[c].data() + audio_data_index_);
 #ifdef MANUALLY_FTZ
             k_filter_.manuallyFTZ(c);
 #endif
         }
         audio_data_index_ += frames;
+    }
+
+    /**
+     * @brief Filter as many whole subblocks as possible, and add the resulting gating blocks
+     *
+     * In the filter, every sample depends on the previous one, so SIMD does not help with one stretch of audio.
+     * Instead, divide the audio into one segment per lane, and filter all segments at the same time.
+     *
+     * All lanes but the first start with an empty filter state, some time before the audio they are responsible for.
+     * The error this causes decays by exp(-239 t), where t is the time in seconds, because of the poles of the
+     * high-pass filter in KFilter. After 200 ms, it is down by a factor of about 1e-19, far below the precision of
+     * double.
+     *
+     * @return The number of frames that were processed. Zero if the audio is not suitable.
+     */
+    template <ConstData T>
+    std::size_t Impl::filterSubBlocksInLanes(T* src, std::size_t offset, std::size_t frames)
+    {
+        constexpr std::size_t lanes = KFilter::num_lanes;
+        constexpr std::size_t warmup = 2;
+        static_assert(warmup * subblock_ms >= 200);
+        /* Small enough to keep the audio of all lanes in the L1 cache while looping over a few channels */
+        constexpr std::size_t max_chunk_frames = 480;
+        /* 200 dB above full scale. If the audio is louder than this, the ringing of the filter may still matter after the
+         * warmup. NaN and infinity never leave the filter. In those cases, leave all of the audio to the regular filter.
+         * It overwrites what has been written to the audio buffer here. */
+        const double max_energy = 1e20 * static_cast<double>(samples_in_100ms_);
+
+        const std::size_t subblocks = frames / samples_in_100ms_;
+        if (subblocks < m_subblocks) {
+            return 0;
+        }
+
+        /* All lanes filter the same number of subblocks, so what they are responsible for may overlap a bit */
+        const std::size_t subblocks_per_lane = warmup + (subblocks - warmup + lanes - 1) / lanes;
+        std::array<std::size_t, lanes> first_subblock;
+        for (std::size_t l = 0; l < lanes; ++l) {
+            first_subblock[l] = l * (subblocks - subblocks_per_lane) / (lanes - 1);
+        }
+
+        const std::size_t channels = audio_data_.size();
+        const std::size_t stride = std::is_pointer_v<T> ? 1 : channels;
+        const std::size_t buffer_subblocks = audio_data_frames_ / samples_in_100ms_;
+        const std::size_t buffer_position = audio_data_index_ / samples_in_100ms_;
+
+        std::vector<KFilter::LaneState> states;
+        states.reserve(channels);
+        for (std::size_t c = 0; c < channels; ++c) {
+            states.push_back(k_filter_.laneState(c));
+        }
+        std::vector<double> subblock_energies(subblocks);
+        std::array<double, lanes * max_chunk_frames> squared;
+
+        for (std::size_t s = 0; s < subblocks_per_lane; ++s) {
+            const auto is_warm = [s](std::size_t lane) { return lane == 0 || s >= warmup; };
+            /* Only the most recent subblocks have to end up in the audio buffer */
+            const auto is_buffered = [&](std::size_t lane) {
+                return is_warm(lane) && first_subblock[lane] + s + buffer_subblocks >= subblocks;
+            };
+            bool any_buffered = false;
+            for (std::size_t l = 0; l < lanes; ++l) {
+                any_buffered |= is_buffered(l);
+            }
+
+            std::array<double, lanes> energy{};
+            for (std::size_t start = 0; start < samples_in_100ms_; start += max_chunk_frames) {
+                const std::size_t chunk_frames = std::min<std::size_t>(max_chunk_frames, samples_in_100ms_ - start);
+                for (std::size_t c = 0; c < channels; ++c) {
+                    if (channel_map_[c] == Channel::Unused) {
+                        continue;
+                    }
+                    std::array<decltype(samplePointer(src, 0, 0, 0)), lanes> lane_src;
+                    for (std::size_t l = 0; l < lanes; ++l) {
+                        const std::size_t frame = offset + (first_subblock[l] + s) * samples_in_100ms_ + start;
+                        lane_src[l] = samplePointer(src, frame, c, channels);
+                    }
+                    std::array<double, lanes> channel_energy{};
+                    k_filter_.filterLanes(states[c], lane_src.data(), stride, chunk_frames, channel_energy.data(),
+                                          any_buffered ? squared.data() : nullptr);
+                    for (std::size_t l = 0; l < lanes; ++l) {
+                        energy[l] += channel_weight_[c] * channel_energy[l];
+                        if (is_buffered(l)) {
+                            const std::size_t buffer_subblock =
+                                (buffer_position + first_subblock[l] + s) % buffer_subblocks;
+                            double* audio = audio_data_[c].data() + buffer_subblock * samples_in_100ms_ + start;
+                            for (std::size_t i = 0; i < chunk_frames; ++i) {
+                                audio[i] = squared[i * lanes + l];
+                            }
+                        }
+                    }
+                }
+            }
+            for (std::size_t l = 0; l < lanes; ++l) {
+                /* Written like this to also catch NaN */
+                if (!(energy[l] <= max_energy)) {
+                    return 0;
+                }
+                if (is_warm(l)) {
+                    subblock_energies[first_subblock[l] + s] = energy[l];
+                }
+            }
+        }
+
+        for (std::size_t c = 0; c < channels; ++c) {
+            if (channel_map_[c] != Channel::Unused) {
+                k_filter_.continueFromLastLane(c, states[c]);
+            }
+        }
+        /* The first gating block needs several subblocks, all other blocks only need one more */
+        const std::size_t needed_subblocks = needed_frames_ / samples_in_100ms_;
+        for (std::size_t i = 0; i < subblocks; ++i) {
+            addSubBlock(subblock_energies[i]);
+            if (i + 1 >= needed_subblocks) {
+                addGatingBlocks();
+            }
+        }
+        needed_frames_ = samples_in_100ms_;
+        audio_data_index_ = (buffer_position + subblocks) % buffer_subblocks * samples_in_100ms_;
+        calc_audio_index_ = audio_data_index_;
+
+        return subblocks * samples_in_100ms_;
     }
 
     template <ConstData T>
@@ -302,21 +428,26 @@ namespace loudness::detail {
     {
         const ScopedFTZ guard;
         std::size_t src_index = 0;
+        /* Without gating blocks, only the audio buffer is needed */
+        bool try_lanes = (mode_ & Mode::EBU_I) == Mode::EBU_I || (mode_ & Mode::EBU_LRA) == Mode::EBU_LRA;
         while (frames > 0) {
-            if (frames >= needed_frames_) {
+            if (try_lanes && audio_data_index_ == calc_audio_index_) {
+                const std::size_t processed_frames = std::visit(
+                    [this, src_index, frames](auto&& src) { return filterSubBlocksInLanes(src, src_index, frames); },
+                    src);
+                src_index += processed_frames;
+                frames -= processed_frames;
+                /* Whatever is left is either too short or not suitable */
+                try_lanes = false;
+            }
+            else if (frames >= needed_frames_) {
                 std::visit([this, src_index](auto&& src) { filter(src, src_index, needed_frames_); }, src);
                 src_index += needed_frames_;
                 frames -= needed_frames_;
                 /* calculate the new gating block */
-                if ((mode_ & Mode::EBU_I) == Mode::EBU_I) {
+                if ((mode_ & Mode::EBU_I) == Mode::EBU_I || (mode_ & Mode::EBU_LRA) == Mode::EBU_LRA) {
                     calcSubBlocks();
-                    addIntegrationBlock();
-                }
-                if ((mode_ & Mode::EBU_LRA) == Mode::EBU_LRA) {
-                    calcSubBlocks();
-                    if (calculated_subblocks_.size() >= st_subblocks) {
-                        addShorttermBlock();
-                    }
+                    addGatingBlocks();
                 }
                 /* 100ms are needed for all blocks besides the first one */
                 needed_frames_ = samples_in_100ms_;
@@ -348,10 +479,25 @@ namespace loudness::detail {
                                                         audio_data_[c].cbegin() + calc_audio_index_ + samples_in_100ms_,
                                                         0.0);
             }
-            calculated_subblocks_.push_back(sum);
-            if (calculated_subblocks_.size() > num_subblocks) [[likely]] {
-                calculated_subblocks_.pop_front();
-            }
+            addSubBlock(sum);
+        }
+    }
+
+    void Impl::addSubBlock(double energy)
+    {
+        calculated_subblocks_.push_back(energy);
+        if (calculated_subblocks_.size() > num_subblocks) [[likely]] {
+            calculated_subblocks_.pop_front();
+        }
+    }
+
+    void Impl::addGatingBlocks()
+    {
+        if ((mode_ & Mode::EBU_I) == Mode::EBU_I) {
+            addIntegrationBlock();
+        }
+        if ((mode_ & Mode::EBU_LRA) == Mode::EBU_LRA && calculated_subblocks_.size() >= st_subblocks) {
+            addShorttermBlock();
         }
     }
 

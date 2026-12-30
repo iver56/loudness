@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "loudness/meter.hpp"
 
@@ -18,6 +19,8 @@ constexpr double kMinDurationSec = 0.4;
 constexpr std::size_t kMinSamplesForThreading = 100'000;
 
 using FloatArray = py::array_t<float, py::array::c_style | py::array::forcecast>;
+/* Accepts any memory layout without copying */
+using StridedFloatArray = py::array_t<float, py::array::forcecast>;
 
 struct AudioView {
     const float *data;
@@ -30,8 +33,9 @@ struct AudioView {
     }
 };
 
-/* The returned view is only valid for as long as samples is alive */
-AudioView get_audio_view(const FloatArray &samples)
+/* The returned view is only valid for as long as samples is alive. Its data is interleaved if Array is FloatArray. */
+template <class Array>
+AudioView get_audio_view(const Array &samples)
 {
     if (samples.ndim() != 1 && samples.ndim() != 2)
         throw std::runtime_error(
@@ -74,13 +78,25 @@ double to_decibels(double amplitude)
  *
  * Returns LUFS as double
  */
-double integrated_loudness(const FloatArray &samples, int sample_rate)
+double integrated_loudness(const StridedFloatArray &samples, int sample_rate)
 {
     const auto audio = get_audio_view(samples);
     check_min_duration(audio, sample_rate);
 
     auto meter = make_meter<Mode::EBU_I | Mode::Histogram>(audio, sample_rate);
-    meter.addFrames(audio.data, audio.frames);
+    if (audio.channels > 1 && samples.strides(0) == sizeof(float)) {
+        // The samples of each channel are next to each other. This is typical for transposed arrays that had the
+        // shape (channels, samples). Making them interleaved would take longer than calculating the loudness.
+        std::vector<const float *> channels;
+        for (unsigned int c = 0; c < audio.channels; ++c)
+            channels.push_back(samples.data(0, c));
+        meter.addFrames(channels.data(), audio.frames);
+    }
+    else {
+        // Only makes a copy if the samples are not interleaved already
+        const FloatArray interleaved(samples);
+        meter.addFrames(interleaved.data(), audio.frames);
+    }
     return meter.loudnessGlobal();
 }
 
