@@ -8,6 +8,7 @@
 #include <cassert>
 #include <deque>
 #include <gcem.hpp>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <type_traits>
@@ -45,8 +46,16 @@ namespace loudness::detail {
         template <ConstData T>
         std::size_t filterSubBlocksInLanes(T* src, std::size_t offset, std::size_t frames);
 
+        void findPeaks(DataType src, std::size_t frames);
+
         template <ConstData T>
-        void findSamplePeaks(T* src, std::size_t frames);
+        void findChannelPeaks(T* const* src, std::size_t frames, std::size_t chan);
+
+        template <typename T>
+        void findInterleavedPeaks(const T* src, std::size_t frames);
+
+        void updateSamplePeak(std::size_t chan, double peak);
+        void updateTruePeak(std::size_t chan);
 
         /** Filtered audio data (used as ring buffer). */
         std::vector<std::vector<double>> audio_data_;
@@ -208,10 +217,10 @@ namespace loudness::detail {
     void Impl::initInterpolator(unsigned int num_channels, unsigned long samplerate)
     {
         if (samplerate < 96000) {
-            interpolator_.emplace(49, 4, num_channels);
+            interpolator_.emplace(4, num_channels);
         }
         else if (samplerate < 192000) {
-            interpolator_.emplace(49, 2, num_channels);
+            interpolator_.emplace(2, num_channels);
         }
         else {
             interpolator_ = std::nullopt;
@@ -370,32 +379,94 @@ namespace loudness::detail {
         return subblocks * samples_in_100ms_;
     }
 
-    template <ConstData T>
-    void Impl::findSamplePeaks(T* src, std::size_t frames)
+    /** Whether float can represent all values of T, apart from the scaling of integers */
+    template <typename T>
+    constexpr bool fits_in_float = std::numeric_limits<T>::digits <= std::numeric_limits<float>::digits;
+
+    void Impl::updateSamplePeak(std::size_t chan, double peak)
     {
-        const std::size_t channels = sample_peak_.size();
-        for (std::size_t chan = 0; chan < channels; ++chan) {
-            if constexpr (std::is_pointer_v<T>) {
-                using U = std::remove_pointer_t<T>;
-                auto minmax = std::minmax_element(src[chan], src[chan] + frames);
-                last_sample_peak_[chan] =
-                    static_cast<double>(std::max<U>(-*minmax.first, *minmax.second)) / getScalingFactor<U>();
-            }
-            else {
-                const std::size_t channels = sample_peak_.size();
-                double max = 0.0;
-                for (std::size_t i = 0; i < frames; ++i) {
-                    const double cur = std::abs(static_cast<double>(src[i * channels + chan]));
-                    if (cur > max) {
-                        max = cur;
-                    }
-                }
-                last_sample_peak_[chan] = max / getScalingFactor<T>();
-            }
-            if (last_sample_peak_[chan] > sample_peak_[chan]) {
-                sample_peak_[chan] = last_sample_peak_[chan];
+        last_sample_peak_[chan] = peak;
+        sample_peak_[chan] = std::max(sample_peak_[chan], peak);
+    }
+
+    void Impl::updateTruePeak(std::size_t chan)
+    {
+        true_peak_[chan] = std::max(true_peak_[chan], interpolator_->peak(chan));
+    }
+
+    template <ConstData T>
+    void Impl::findChannelPeaks(T* const* src, std::size_t frames, std::size_t chan)
+    {
+        using Sample = std::remove_const_t<T>;
+        if (interpolator_.has_value()) {
+            interpolator_->processChannel(src[chan], frames, chan);
+            updateTruePeak(chan);
+            if constexpr (fits_in_float<Sample>) {
+                updateSamplePeak(chan, interpolator_->samplePeak(chan));
+                return;
             }
         }
+        if constexpr (std::is_same_v<Sample, float>) {
+            float peak = 0.f;
+            loudness::findSamplePeaks(src[chan], frames, 1, &peak);
+            updateSamplePeak(chan, peak);
+        }
+        else {
+            const auto [min, max] = std::minmax_element(src[chan], src[chan] + frames);
+            updateSamplePeak(chan, frames == 0 ? 0.0
+                                               : std::max(-static_cast<double>(*min), static_cast<double>(*max)) /
+                                                     getScalingFactor<Sample>());
+        }
+    }
+
+    template <typename T>
+    void Impl::findInterleavedPeaks(const T* src, std::size_t frames)
+    {
+        const std::size_t channels = sample_peak_.size();
+        if (interpolator_.has_value()) {
+            interpolator_->process(src, frames);
+            for (std::size_t c = 0; c < channels; ++c) {
+                updateTruePeak(c);
+                if constexpr (fits_in_float<T>) {
+                    updateSamplePeak(c, interpolator_->samplePeak(c));
+                }
+            }
+            if constexpr (fits_in_float<T>) {
+                return;
+            }
+        }
+        if constexpr (std::is_same_v<T, float>) {
+            std::array<float, max_channels> peaks;
+            loudness::findSamplePeaks(src, frames, channels, peaks.data());
+            for (std::size_t c = 0; c < channels; ++c) {
+                updateSamplePeak(c, peaks[c]);
+            }
+        }
+        else {
+            for (std::size_t c = 0; c < channels; ++c) {
+                double max = 0.0;
+                for (std::size_t i = 0; i < frames; ++i) {
+                    max = std::max(max, std::abs(static_cast<double>(src[i * channels + c])));
+                }
+                updateSamplePeak(c, max / getScalingFactor<T>());
+            }
+        }
+    }
+
+    void Impl::findPeaks(DataType src, std::size_t frames)
+    {
+        std::visit(
+            [this, frames](auto src) {
+                if constexpr (std::is_pointer_v<std::remove_pointer_t<decltype(src)>>) {
+                    for (std::size_t c = 0; c < sample_peak_.size(); ++c) {
+                        findChannelPeaks(src, frames, c);
+                    }
+                }
+                else {
+                    findInterleavedPeaks(src, frames);
+                }
+            },
+            src);
     }
 
     double Impl::energyInInterval(std::size_t interval_frames) const
@@ -618,25 +689,37 @@ namespace loudness::detail {
             pimpl_->pool_.emplace();
         }
 
-        if (pimpl_->interpolator_.has_value()) {
-            for (unsigned int c = 0; c < channels_; ++c) {
-                pimpl_->pool_->push_task([this, c, src, frames] {
+        if ((mode_ & Mode::SamplePeak) == Mode::SamplePeak) {
+            /* Interleaved channels are processed together, which is a lot faster than one by one. Sample peaks are so
+             * lightweight that it is never worth it to parallelize them. */
+            const bool parallelize_channels = std::visit(
+                [this](auto src) {
+                    return std::is_pointer_v<std::remove_pointer_t<decltype(src)>> && pimpl_->interpolator_.has_value();
+                },
+                src);
+            if (parallelize_channels) {
+                for (unsigned int c = 0; c < channels_; ++c) {
+                    pimpl_->pool_->push_task([this, c, src, frames] {
+                        const ScopedFTZ guard;
+                        std::visit(
+                            [this, c, frames](auto src) {
+                                if constexpr (std::is_pointer_v<std::remove_pointer_t<decltype(src)>>) {
+                                    pimpl_->findChannelPeaks(src, frames, c);
+                                }
+                            },
+                            src);
+                    });
+                }
+            }
+            else {
+                pimpl_->pool_->push_task([this, src, frames] {
                     const ScopedFTZ guard;
-                    std::visit([this, c, frames](auto&& src) { pimpl_->interpolator_->process(src, frames, c); }, src);
-                    if (pimpl_->interpolator_->peak(c) > pimpl_->true_peak_[c]) {
-                        pimpl_->true_peak_[c] = pimpl_->interpolator_->peak(c);
-                    }
+                    pimpl_->findPeaks(src, frames);
                 });
             }
         }
         if ((mode_ & Mode::EBU_M) == Mode::EBU_M) {
             pimpl_->pool_->push_task(&Impl::addFramesLoudness, pimpl_.get(), src, frames);
-        }
-        // Sample peak is so lightweight it is never worth parallelizing channels
-        if ((mode_ & Mode::SamplePeak) == Mode::SamplePeak) {
-            pimpl_->pool_->push_task([this, src, frames] {
-                std::visit([this, frames](auto&& src) { pimpl_->findSamplePeaks(src, frames); }, src);
-            });
         }
 
         pimpl_->pool_->wait_for_tasks();
@@ -645,18 +728,8 @@ namespace loudness::detail {
     void Meter::addFrames(DataType src, std::size_t frames)
     {
         const ScopedFTZ guard;
-        // Find new sample peak
         if ((mode_ & Mode::SamplePeak) == Mode::SamplePeak) {
-            std::visit([this, frames](auto&& src) { pimpl_->findSamplePeaks(src, frames); }, src);
-        }
-        // Find new true peak
-        if (pimpl_->interpolator_.has_value()) {
-            for (unsigned int c = 0; c < channels_; ++c) {
-                std::visit([this, frames, c](auto&& src) { pimpl_->interpolator_->process(src, frames, c); }, src);
-                if (pimpl_->interpolator_->peak(c) > pimpl_->true_peak_[c]) {
-                    pimpl_->true_peak_[c] = pimpl_->interpolator_->peak(c);
-                }
-            }
+            pimpl_->findPeaks(src, frames);
         }
 
         if ((mode_ & Mode::EBU_M) == Mode::EBU_M) {
@@ -802,7 +875,7 @@ namespace loudness::detail {
             throw std::out_of_range("Invalid channel index");
         }
         if (pimpl_->interpolator_.has_value()) {
-            return std::max(static_cast<double>(pimpl_->interpolator_->peak(channel_index)),
+            return std::max(pimpl_->interpolator_->peak(channel_index),
                             pimpl_->last_sample_peak_[channel_index]);
         }
         return pimpl_->last_sample_peak_[channel_index];

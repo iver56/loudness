@@ -14,6 +14,51 @@ def make_sine(frequency, sample_rate, phase_degrees, amplitude, duration=1.0):
     return sine.astype(np.float32)
 
 
+def reference_true_peak(audio, sample_rate):
+    """Straightforward double precision implementation, with a 49-tap windowed sinc"""
+    factor = 4 if sample_rate < 96000 else 2
+    distance = np.arange(-24, 25)
+    taps = np.sinc(distance / factor) * (0.5 + 0.5 * np.cos(np.pi * distance / 24))
+    audio = audio.astype(np.float64)
+    peak = np.abs(audio).max()
+    for channel in audio.T:
+        for phase in range(1, factor):
+            interpolated = np.convolve(channel, taps[phase::factor])[: len(channel)]
+            peak = max(peak, np.abs(interpolated).max())
+    return 20 * np.log10(peak)
+
+
+# Audio is processed in blocks of 32 frames, and shorter audio is handled separately
+@pytest.mark.parametrize("num_frames", [1, 11, 12, 23, 31, 32, 33, 63, 64, 65, 1000])
+@pytest.mark.parametrize("num_channels", [1, 2, 3, 6, 64])
+@pytest.mark.parametrize("sample_rate", [48000, 96000])
+def test_true_peak_matches_reference(num_frames, num_channels, sample_rate):
+    rng = np.random.default_rng(num_frames)
+    noise = rng.uniform(-1, 1, (num_frames, num_channels)).astype(np.float32)
+    # The gain changes over time, so that some parts are much louder than others
+    noise *= 10 ** rng.uniform(-2, 0, (num_frames // 50 + 1, 1)).astype(
+        np.float32
+    ).repeat(50, axis=0)[:num_frames]
+    expected = pytest.approx(reference_true_peak(noise, sample_rate), abs=1e-5)
+    assert loudness.true_peak(noise, sample_rate) == expected
+    # Channels-first memory layout
+    assert loudness.true_peak(np.asfortranarray(noise), sample_rate) == expected
+
+
+@pytest.mark.parametrize("sample_rate", [48000, 96000])
+@pytest.mark.parametrize("num_channels", [1, 2, 3])
+def test_true_peak_is_found_at_any_position(sample_rate, num_channels):
+    """The true peak is between two samples, in audio that is otherwise quiet"""
+    for position in range(150):
+        audio = np.full((170, num_channels), 0.1, dtype=np.float32)
+        audio[position : position + 2, position % num_channels] = 0.5
+        expected = reference_true_peak(audio, sample_rate)
+        assert expected > -5.0
+        assert loudness.true_peak(audio, sample_rate) == pytest.approx(
+            expected, abs=1e-5
+        )
+
+
 @pytest.mark.parametrize("sample_rate", [44100, 48000, 96000])
 @pytest.mark.parametrize(
     "frequency_divisor,phase_degrees,amplitude,expected_dbtp",
@@ -49,7 +94,6 @@ def test_true_peak_no_oversampling_at_high_sample_rate():
     assert loudness.true_peak(audio, 192000) == pytest.approx(sample_peak_db)
 
 
-# The short duration is processed in a single thread, the long one in multiple threads
 @pytest.mark.parametrize("duration", [0.5, 5.0])
 @pytest.mark.parametrize("loudest_channel", [0, 1, 2])
 def test_true_peak_is_max_across_channels(duration, loudest_channel):
