@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <stdexcept>
 #include <string>
-#include <utility>
+#include <vector>
 
 #include "loudness/meter.hpp"
 
@@ -18,20 +18,18 @@ constexpr double kMinDurationSec = 0.4;
 constexpr std::size_t kMinSamplesForThreading = 100'000;
 
 using FloatArray = py::array_t<float, py::array::c_style | py::array::forcecast>;
+/* Accepts any memory layout without copying */
+using StridedFloatArray = py::array_t<float, py::array::forcecast>;
 
 struct AudioView {
     const float *data;
     std::size_t frames;
     unsigned int channels;
-
-    [[nodiscard]] bool worth_threading() const
-    {
-        return frames * channels >= kMinSamplesForThreading;
-    }
 };
 
-/* The returned view is only valid for as long as samples is alive */
-AudioView get_audio_view(const FloatArray &samples)
+/* The returned view is only valid for as long as samples is alive. Its data is interleaved if Array is FloatArray. */
+template <class Array>
+AudioView get_audio_view(const Array &samples)
 {
     if (samples.ndim() != 1 && samples.ndim() != 2)
         throw std::runtime_error(
@@ -44,26 +42,11 @@ AudioView get_audio_view(const FloatArray &samples)
             ? static_cast<unsigned int>(samples.shape(1)) : 1U};
 }
 
-void check_min_duration(const AudioView &audio, int sample_rate)
-{
-    const double duration_sec = static_cast<double>(audio.frames) / sample_rate;
-    if (duration_sec < kMinDurationSec)
-        throw py::value_error("audio too short: need at least "
-                              + std::to_string(kMinDurationSec*1000) + " ms, got "
-                              + std::to_string(duration_sec*1000) + " ms");
-}
-
 template <Mode mode>
 loudness::Meter<mode> make_meter(const AudioView &audio, int sample_rate)
 {
     return {loudness::NumChannels(static_cast<int>(audio.channels)),
             loudness::Samplerate(static_cast<long>(sample_rate))};
-}
-
-/* Convert linear amplitude to decibels. Digital silence becomes -inf. */
-double to_decibels(double amplitude)
-{
-    return amplitude > 0.0 ? 20.0 * std::log10(amplitude) : -HUGE_VAL;
 }
 
 /**
@@ -74,13 +57,29 @@ double to_decibels(double amplitude)
  *
  * Returns LUFS as double
  */
-double integrated_loudness(const FloatArray &samples, int sample_rate)
+double integrated_loudness(const StridedFloatArray &samples, int sample_rate)
 {
     const auto audio = get_audio_view(samples);
-    check_min_duration(audio, sample_rate);
+    const double duration_sec = static_cast<double>(audio.frames) / sample_rate;
+    if (duration_sec < kMinDurationSec)
+        throw py::value_error("audio too short: need at least "
+                              + std::to_string(kMinDurationSec*1000) + " ms, got "
+                              + std::to_string(duration_sec*1000) + " ms");
 
     auto meter = make_meter<Mode::EBU_I | Mode::Histogram>(audio, sample_rate);
-    meter.addFrames(audio.data, audio.frames);
+    if (audio.channels > 1 && samples.strides(0) == sizeof(float)) {
+        // The samples of each channel are next to each other. This is typical for transposed arrays that had the
+        // shape (channels, samples). Making them interleaved would take longer than calculating the loudness.
+        std::vector<const float *> channels;
+        for (unsigned int c = 0; c < audio.channels; ++c)
+            channels.push_back(samples.data(0, c));
+        meter.addFrames(channels.data(), audio.frames);
+    }
+    else {
+        // Only makes a copy if the samples are not interleaved already
+        const FloatArray interleaved(samples);
+        meter.addFrames(interleaved.data(), audio.frames);
+    }
     return meter.loudnessGlobal();
 }
 
@@ -95,31 +94,14 @@ double true_peak(const FloatArray &samples, int sample_rate)
 
     auto meter = make_meter<Mode::TruePeak>(audio, sample_rate);
     // The work is divided by channel, so threads do not help for mono
-    if (audio.channels > 1 && audio.worth_threading())
+    if (audio.channels > 1 && audio.frames * audio.channels >= kMinSamplesForThreading)
         meter.addFramesMT(audio.data, audio.frames);
     else
         meter.addFrames(audio.data, audio.frames);
-    return to_decibels(meter.truePeak());
-}
 
-/**
- * Compute integrated loudness (LUFS) and maximum true peak (dBTP).
- *
- * The loudness and the true peak of each channel are calculated in parallel.
- */
-std::pair<double, double> integrated_loudness_and_true_peak(
-    const FloatArray &samples, int sample_rate)
-{
-    const auto audio = get_audio_view(samples);
-    check_min_duration(audio, sample_rate);
-
-    auto meter = make_meter<Mode::EBU_I | Mode::Histogram | Mode::TruePeak>(
-        audio, sample_rate);
-    if (audio.worth_threading())
-        meter.addFramesMT(audio.data, audio.frames);
-    else
-        meter.addFrames(audio.data, audio.frames);
-    return {meter.loudnessGlobal(), to_decibels(meter.truePeak())};
+    const double peak = meter.truePeak();
+    // Digital silence becomes -inf
+    return peak > 0.0 ? 20.0 * std::log10(peak) : -HUGE_VAL;
 }
 
 PYBIND11_MODULE(loudness, m)
@@ -177,32 +159,5 @@ Raises
 ------
 ValueError
     If the audio is empty, has too many channels (>64), or the sample_rate is outside the supported range (4000-2822400 Hz).
-)pbdoc");
-    m.def("integrated_loudness_and_true_peak", &integrated_loudness_and_true_peak,
-          py::arg("samples"), py::arg("sample_rate"),
-          R"pbdoc(
-Compute integrated loudness (LUFS) and maximum true peak (dBTP) in one go.
-
-Gives the same results as integrated_loudness and true_peak, but is faster than
-calling both, except for very short audio, because the calculations run in
-parallel on multiple threads.
-
-Parameters
-----------
-samples: numpy.ndarray float32
-    Mono 1D array (n_samples) or
-    interleaved 2D array (n_samples, n_channels).
-sample_rate: int
-    Sample rate in hertz.
-
-Returns
--------
-tuple[float, float]
-    Integrated loudness in LUFS and maximum true peak in dBTP.
-
-Raises
-------
-ValueError
-    If the audio is too short (<400 ms), has too many channels (>64), or the sample_rate is outside the supported range (4000-2822400 Hz).
 )pbdoc");
 }

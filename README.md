@@ -24,17 +24,11 @@ dbtp = loudness.true_peak(audio, sr)  # maximum across all channels
 print(f"{dbtp:.2f} dBTP")
 ```
 
-If you need both, get them in one go. The calculations run in parallel on multiple threads, which is faster than calling the two functions above:
-
-```python
-lufs, dbtp = loudness.integrated_loudness_and_true_peak(audio, sr)
-```
-
 ## Performance
 
 loudness is significantly faster than the alternatives when calculating integrated loudness on CPU:
 
-![Execution time comparison: loudness 0.1.0: 0.056s, pyebur128 0.1.1: 0.096s, torchaudio 2.8.0: 0.282, pyloudnorm 0.1.1: 0.293s, pyloudness 1.1.2: 0.581s](https://raw.githubusercontent.com/iver56/loudness/main/images/execution_time_comparison.png)
+![Execution time comparison: loudness 0.3.0: 0.005s, loudness 0.1.0: 0.057s, pyebur128 0.1.1: 0.096s, torchaudio 2.8.0: 0.274s, audiotools 0.7.4: 0.274s, pyloudnorm 0.1.1: 0.280s, pyloudness 1.1.2: 0.579s](https://raw.githubusercontent.com/iver56/loudness/main/images/execution_time_comparison.png)
 
 ## Changelog
 
