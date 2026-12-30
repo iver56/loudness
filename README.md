@@ -1,6 +1,6 @@
 # loudness
 
-A Python package (battle-tested C++ under the hood) for calculating integrated loudness (LUFS) with the ITU BS.1770 loudness algorithm. Useful for EBU R 128 compliance. Takes NumPy arrays as input (supports mono and stereo/multichannel). Based on [libloudness](https://github.com/nomonosound/libloudness) (original implementation by Magnus Bro Kolstø, Nomono).
+A Python package (battle-tested C++ under the hood) for calculating integrated loudness (LUFS) and true peak (dBTP) with the ITU BS.1770 loudness algorithm. Useful for EBU R 128 compliance. Takes NumPy arrays as input (supports mono and stereo/multichannel). Based on [libloudness](https://github.com/nomonosound/libloudness) (original implementation by Magnus Bro Kolstø, Nomono).
 
 ## Installation
 
@@ -19,6 +19,15 @@ import loudness
 audio, sr = sf.read("audio.wav", dtype="float32")  # shape (samples, channels)
 lufs = loudness.integrated_loudness(audio, sr)
 print(f"{lufs:.2f} LUFS")
+
+dbtp = loudness.true_peak(audio, sr)  # maximum across all channels
+print(f"{dbtp:.2f} dBTP")
+```
+
+If you need both, get them in one go. The calculations run in parallel on multiple threads, which is faster than calling the two functions above:
+
+```python
+lufs, dbtp = loudness.integrated_loudness_and_true_peak(audio, sr)
 ```
 
 ## Performance

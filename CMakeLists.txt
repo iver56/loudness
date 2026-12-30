@@ -7,6 +7,7 @@ set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS TRUE)
 
 set(PYBIND11_FINDPYTHON ON)
 find_package(pybind11 CONFIG REQUIRED)
+find_package(Threads REQUIRED)
 
 file(GLOB_RECURSE LIBLOUDNESS_SOURCES CONFIGURE_DEPENDS
      "src/loudness/*.cpp")
@@ -20,6 +21,7 @@ target_include_directories(libloudness PUBLIC
 )
 
 target_compile_definitions(libloudness PRIVATE GCEM_USE_STD_MATH_FUNCTIONS)
+target_link_libraries(libloudness PUBLIC Threads::Threads)
 
 pybind11_add_module(loudness src/loudness.cpp)
 target_link_libraries(loudness PRIVATE libloudness)
