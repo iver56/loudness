@@ -71,6 +71,34 @@ jobs:
         with:
           name: wheels-${{ matrix.label }}
           path: wheelhouse/*.whl
+  # The wheels job tests with the latest NumPy, which is always 2.x.
+  # Check that the same wheels also work with NumPy 1.x.
+  test-numpy1:
+    needs: wheels
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.11"
+            numpy-version: "1.23.2"  # minimum supported version
+          - python-version: "3.12"
+            numpy-version: "1.26.4"  # last 1.x version
+    name: test-py${{ matrix.python-version }}-numpy${{ matrix.numpy-version }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheels-linux-x86_64
+          path: wheelhouse
+      - run: python -m pip install "numpy==${{ matrix.numpy-version }}" pytest soundfile
+      # --no-index: use the wheel built in this run, not the one on PyPI, and keep the NumPy version
+      - run: python -m pip install --no-index --find-links wheelhouse loudness
+      - run: python -c "import numpy; assert numpy.__version__ == '${{ matrix.numpy-version }}'"
+      - run: python -m pytest tests
   sdist:
     runs-on: ubuntu-latest
     steps:
@@ -89,6 +117,7 @@ jobs:
   bundle:
     needs:
       - wheels
+      - test-numpy1
       - sdist
     runs-on: ubuntu-latest
     steps:

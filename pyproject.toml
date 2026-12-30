@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.9.6", "pybind11>=2.12", "numpy>=1.22"]
+requires = ["scikit-build-core>=0.9.6", "pybind11>=2.12", "numpy>=1.23.2"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -13,7 +13,7 @@ authors = [
 readme = "README.md"
 license = {text = "MIT"}
 dependencies = [
-    "numpy>=1.22,<3",
+    "numpy>=1.23.2,<3",
 ]
 urls = { "Homepage" = "https://github.com/iver56/loudness" }
 requires-python = ">=3.11"
