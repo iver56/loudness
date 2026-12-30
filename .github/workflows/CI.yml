@@ -14,9 +14,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: linux-x86_64
-            os: ubuntu-latest
-            cibw_archs: "x86_64"
           - label: linux-aarch64
             os: ubuntu-26.04-arm
             cibw_archs: "aarch64"
@@ -30,7 +27,7 @@ jobs:
     name: build-${{ matrix.label }}
     runs-on: ${{ matrix.os }}
 
-    steps:
+    steps: &build-wheels-steps
       - uses: actions/checkout@v7
         with:
           submodules: recursive
@@ -71,10 +68,21 @@ jobs:
         with:
           name: wheels-${{ matrix.label }}
           path: wheelhouse/*.whl
-  # The wheels job tests with the latest NumPy, which is always 2.x.
+  # Separate from the other platforms, so that test-numpy1 only has to wait for this one
+  wheels-linux-x86_64:
+    strategy:
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            cibw_archs: "x86_64"
+    name: build-${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    steps: *build-wheels-steps
+  # The wheels jobs test with the latest NumPy, which is always 2.x.
   # Check that the same wheels also work with NumPy 1.x.
   test-numpy1:
-    needs: wheels
+    needs: wheels-linux-x86_64
     strategy:
       fail-fast: false
       matrix:
@@ -117,6 +125,7 @@ jobs:
   bundle:
     needs:
       - wheels
+      - wheels-linux-x86_64
       - test-numpy1
       - sdist
     runs-on: ubuntu-latest
