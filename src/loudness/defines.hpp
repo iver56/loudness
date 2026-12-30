@@ -12,7 +12,22 @@
 namespace loudness {
 
     static constexpr int max_channels = 64;
-    static constexpr long min_samplerate = 16;
+    /* The minimum sample rate is 4000 Hz for two reasons:
+     *
+     * 1. Valid filter: the first stage of the K-weighting filter (see KFilter) is centered at
+     *    f0 = ~1682 Hz, which has to be below the Nyquist frequency. That requires a sample rate
+     *    above 2 * f0 = ~3364 Hz. Below that, tan(pi * f0 / samplerate) is no longer meaningful, and
+     *    the filter can become unstable, so the measured loudness would be wrong.
+     *
+     * 2. Buffer sizes: audio is processed in subblocks of 100 ms, rounded to a whole number of
+     *    samples. Gating blocks (400 ms) and short-term blocks (3 s) consist of 4 and 30 such
+     *    subblocks. At very low sample rates, that rounding can make 4 or 30 subblocks larger than
+     *    the audio buffer, which would lead to out-of-bounds access. This affects some sample rates
+     *    up to 145 Hz (400 ms blocks: 16 and 17 Hz, 3 s blocks: up to 145 Hz).
+     *
+     * 4000 Hz satisfies both with some margin, and still allows 8 kHz telephone audio.
+     */
+    static constexpr long min_samplerate = 4000;
     static constexpr long max_samplerate = 2822400;
 
     /* @warning this is the theoretical max, your system will run out of memory before this.

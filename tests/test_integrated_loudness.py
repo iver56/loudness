@@ -37,6 +37,19 @@ def test_too_low_sample_rate():
         loudness.integrated_loudness(samples, 4)
 
 
+@pytest.mark.parametrize("sample_rate", [16, 17, 145, 3999])
+def test_sample_rate_just_below_minimum(sample_rate):
+    # 16 and 17 Hz used to cause a heap buffer overflow
+    samples = np.zeros((5000,), dtype=np.float32)
+    with pytest.raises(ValueError):
+        loudness.integrated_loudness(samples, sample_rate)
+
+
+def test_minimum_sample_rate():
+    samples = np.tile(np.array([0.5, -0.5], dtype=np.float32), 50_000)
+    assert np.isfinite(loudness.integrated_loudness(samples, 4000))
+
+
 def test_too_high_sample_rate():
     samples = np.zeros((1_250_000,), dtype=np.float32)
     with pytest.raises(ValueError):

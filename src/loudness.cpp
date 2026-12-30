@@ -70,6 +70,6 @@ float
 Raises
 ------
 ValueError
-    If the audio is too short (<400 ms), has too many channels (>64), or the sample_rate is outside the supported range (16-2822400 Hz).
+    If the audio is too short (<400 ms), has too many channels (>64), or the sample_rate is outside the supported range (4000-2822400 Hz).
 )pbdoc");
 }
