@@ -32,7 +32,7 @@ lufs, dbtp = loudness.integrated_loudness_and_true_peak(audio, sr)
 
 ## Performance
 
-loudness is significantly faster than the alternatives when running on CPU:
+loudness is significantly faster than the alternatives when calculating integrated loudness on CPU:
 
 ![Execution time comparison: loudness 0.1.0: 0.056s, pyebur128 0.1.1: 0.096s, torchaudio 2.8.0: 0.282, pyloudnorm 0.1.1: 0.293s, pyloudness 1.1.2: 0.581s](https://raw.githubusercontent.com/iver56/loudness/main/images/execution_time_comparison.png)
 
