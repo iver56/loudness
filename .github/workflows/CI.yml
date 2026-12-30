@@ -35,6 +35,21 @@ jobs:
         with:
           submodules: recursive
 
+      # The C++ runtime bundled into the Windows wheels must be at least as new as the
+      # compiler. Without this, delvewheel may pick up an old msvcp140.dll from PATH.
+      - name: Locate Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\msvcp140.dll" |
+            Sort-Object { $_.VersionInfo.FileVersionRaw } |
+            Select-Object -Last 1
+          if (-not $crt) { throw "No Visual C++ runtime found in '$vs'" }
+          Write-Host "Using $crt ($($crt.VersionInfo.FileVersionRaw))"
+          "VC_RUNTIME_DIR=$($crt.DirectoryName)" >> $env:GITHUB_ENV
+
       - uses: pypa/cibuildwheel@v4.4.0
         env:
           CIBW_BEFORE_ALL_LINUX: |
@@ -45,6 +60,10 @@ jobs:
             fi
           CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-*"
           CIBW_ARCHS: ${{ matrix.cibw_archs }}
+          # Turn warnings into errors, so a runtime older than the compiler fails the build
+          CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: >-
+            python -W error::UserWarning -m delvewheel repair
+            --add-path "%VC_RUNTIME_DIR%" -w {dest_dir} -v {wheel}
           CIBW_TEST_REQUIRES: "numpy pytest soundfile"
           CIBW_TEST_COMMAND: "pytest {project}/tests"
 
