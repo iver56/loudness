@@ -5,6 +5,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+* Add support for Python 3.15
+
 ### Changed
 
 * Raise the minimum supported sample rate from 16 Hz to 4000 Hz. Lower sample rates are not compatible with the loudness filter and the internal buffer sizes.

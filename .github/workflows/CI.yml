@@ -58,7 +58,7 @@ jobs:
             else
               yum install -y libsndfile-devel
             fi
-          CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-*"
+          CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-* cp315-*"
           CIBW_ARCHS: ${{ matrix.cibw_archs }}
           # Turn warnings into errors, so a runtime older than the compiler fails the build
           CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: >-
