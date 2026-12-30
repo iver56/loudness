@@ -1,11 +1,6 @@
-from pathlib import Path
-
 import loudness
 import numpy as np
 import pytest
-import soundfile
-
-TEST_FIXTURES_PATH = Path(__file__).resolve().parent.parent / "test_fixtures"
 
 
 def make_sine(frequency, sample_rate, phase_degrees, amplitude, duration=1.0):
@@ -78,10 +73,7 @@ def test_true_peak_short_audio():
 def test_silence(shape):
     audio = np.zeros(shape, dtype=np.float32)
     assert loudness.true_peak(audio, 48000) == -np.inf
-    assert loudness.integrated_loudness_and_true_peak(audio, 48000) == (
-        -np.inf,
-        -np.inf,
-    )
+    assert loudness.integrated_loudness(audio, 48000) == -np.inf
 
 
 @pytest.mark.parametrize("shape", [(0,), (0, 2), (5000, 0), (2, 5000)])
@@ -94,34 +86,3 @@ def test_true_peak_invalid_shape(shape):
 def test_true_peak_invalid_sample_rate(sample_rate):
     with pytest.raises(ValueError):
         loudness.true_peak(np.zeros((5000,), dtype=np.float32), sample_rate)
-
-
-@pytest.mark.parametrize("filename", ["p286_011.wav", "perfect-alley1.ogg"])
-@pytest.mark.parametrize("duration", [1.5, None])
-def test_combined_equals_separate(filename, duration):
-    audio, sample_rate = soundfile.read(TEST_FIXTURES_PATH / filename, dtype=np.float32)
-    if duration is not None:
-        audio = audio[: int(duration * sample_rate)]
-    lufs, dbtp = loudness.integrated_loudness_and_true_peak(audio, sample_rate)
-    assert lufs == loudness.integrated_loudness(audio, sample_rate)
-    assert dbtp == loudness.true_peak(audio, sample_rate)
-
-
-@pytest.mark.parametrize("num_channels", [1, 2, 6, 64])
-def test_combined_equals_separate_noise(num_channels):
-    rng = np.random.default_rng(42)
-    audio = rng.uniform(-0.5, 0.5, (150_000, num_channels)).astype(np.float32)
-    lufs, dbtp = loudness.integrated_loudness_and_true_peak(audio, 48000)
-    assert lufs == loudness.integrated_loudness(audio, 48000)
-    assert dbtp == loudness.true_peak(audio, 48000)
-
-
-@pytest.mark.parametrize(
-    "shape,sample_rate",
-    [((15000,), 44100), ((25000, 65), 44100), ((5000,), 3999)],
-)
-def test_combined_invalid_input(shape, sample_rate):
-    with pytest.raises(ValueError):
-        loudness.integrated_loudness_and_true_peak(
-            np.zeros(shape, dtype=np.float32), sample_rate
-        )

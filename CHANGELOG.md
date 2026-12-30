@@ -9,7 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * Add support for Python 3.15
 * Add `true_peak`, for calculating the maximum true peak in dBTP
-* Add `integrated_loudness_and_true_peak`, which calculates both in parallel. This is faster than calling the two functions separately, except for very short audio.
 
 ### Changed
 
