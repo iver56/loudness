@@ -14,9 +14,6 @@ using Mode  = loudness::Mode;
 
 constexpr double kMinDurationSec = 0.4;
 
-/* Below this number of samples (frames * channels), starting threads costs more than it saves */
-constexpr std::size_t kMinSamplesForThreading = 100'000;
-
 using FloatArray = py::array_t<float, py::array::c_style | py::array::forcecast>;
 /* Accepts any memory layout without copying */
 using StridedFloatArray = py::array_t<float, py::array::forcecast>;
@@ -49,6 +46,24 @@ loudness::Meter<mode> make_meter(const AudioView &audio, int sample_rate)
             loudness::Samplerate(static_cast<long>(sample_rate))};
 }
 
+template <Mode mode>
+void add_frames(loudness::Meter<mode> &meter, const StridedFloatArray &samples, const AudioView &audio)
+{
+    if (audio.channels > 1 && samples.strides(0) == sizeof(float)) {
+        // The samples of each channel are next to each other. This is typical for transposed arrays that had the
+        // shape (channels, samples). Making them interleaved would take longer than processing them.
+        std::vector<const float *> channels;
+        for (unsigned int c = 0; c < audio.channels; ++c)
+            channels.push_back(samples.data(0, c));
+        meter.addFrames(channels.data(), audio.frames);
+    }
+    else {
+        // Only makes a copy if the samples are not interleaved already
+        const FloatArray interleaved(samples);
+        meter.addFrames(interleaved.data(), audio.frames);
+    }
+}
+
 /**
  * Compute integrated loudness (LUFS) for a mono or interleaved buffer.
  *
@@ -67,37 +82,21 @@ double integrated_loudness(const StridedFloatArray &samples, int sample_rate)
                               + std::to_string(duration_sec*1000) + " ms");
 
     auto meter = make_meter<Mode::EBU_I | Mode::Histogram>(audio, sample_rate);
-    if (audio.channels > 1 && samples.strides(0) == sizeof(float)) {
-        // The samples of each channel are next to each other. This is typical for transposed arrays that had the
-        // shape (channels, samples). Making them interleaved would take longer than calculating the loudness.
-        std::vector<const float *> channels;
-        for (unsigned int c = 0; c < audio.channels; ++c)
-            channels.push_back(samples.data(0, c));
-        meter.addFrames(channels.data(), audio.frames);
-    }
-    else {
-        // Only makes a copy if the samples are not interleaved already
-        const FloatArray interleaved(samples);
-        meter.addFrames(interleaved.data(), audio.frames);
-    }
+    add_frames(meter, samples, audio);
     return meter.loudnessGlobal();
 }
 
 /**
  * Compute the maximum true peak (dBTP) across all channels.
  */
-double true_peak(const FloatArray &samples, int sample_rate)
+double true_peak(const StridedFloatArray &samples, int sample_rate)
 {
     const auto audio = get_audio_view(samples);
     if (audio.frames == 0)
         throw py::value_error("samples must not be empty");
 
     auto meter = make_meter<Mode::TruePeak>(audio, sample_rate);
-    // The work is divided by channel, so threads do not help for mono
-    if (audio.channels > 1 && audio.frames * audio.channels >= kMinSamplesForThreading)
-        meter.addFramesMT(audio.data, audio.frames);
-    else
-        meter.addFrames(audio.data, audio.frames);
+    add_frames(meter, samples, audio);
 
     const double peak = meter.truePeak();
     // Digital silence becomes -inf
@@ -138,8 +137,6 @@ Compute the maximum true peak (dBTP) across all channels.
 The true peak is estimated by oversampling: 4x for sample rates below 96000 Hz
 and 2x for sample rates below 192000 Hz. At higher sample rates, there is no
 oversampling, so the result is the sample peak.
-
-May use multiple threads if there is more than one channel.
 
 Parameters
 ----------

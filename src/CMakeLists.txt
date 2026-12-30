@@ -12,6 +12,9 @@ add_library(loudness
   loudness/bs1770-calculator.hpp
   loudness/constants.hpp
   loudness/defines.hpp
+  loudness/detail/interpolator-avx2.cpp
+  loudness/detail/interpolator-avx2.hpp
+  loudness/detail/interpolator-kernel.hpp
   loudness/detail/k-filter-avx2.cpp
   loudness/detail/k-filter-avx2.hpp
   loudness/detail/k-filter-kernel.hpp
